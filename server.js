@@ -258,7 +258,7 @@ app.post('/shipping-rates', async (req, res) => {
       shopifyRate.destination.country_code ||
       '';
 
-    const shopifyRates = swotzyRates
+    const mappedRates = swotzyRates
       .filter((rate) => {
         const allowed = shouldReturnSwotzyRate(
           rate,
@@ -283,6 +283,10 @@ app.post('/shipping-rates', async (req, res) => {
         );
       })
       .filter(Boolean);
+
+    const shopifyRates = finalizeShopifyRates(
+      mappedRates
+    );
 
     console.log('\nRates returned to Shopify:');
     console.dir(shopifyRates, {
@@ -800,7 +804,15 @@ function mapSwotzyRateToShopify(
     rate.title ||
     `Delivery ${index + 1}`;
 
+  /*
+   * Swotzy присылает service строкой ('B2C', 'T', 'PREMIUM').
+   * У строки нет .id/.code, поэтому раньше всегда
+   * срабатывал запасной вариант index + 1 и код
+   * менялся вместе с порядком тарифов в ответе.
+   */
   const serviceId =
+    (typeof rate.service === 'string' &&
+      rate.service.trim()) ||
     rate.service?.id ||
     rate.service?.code ||
     rate.service_id ||
@@ -871,6 +883,72 @@ function mapSwotzyRateToShopify(
   }
 
   return shopifyRate;
+}
+
+/**
+ * Финальная обработка тарифов перед отправкой в Shopify:
+ *
+ * 1. Убирает дубли — тарифы, которые покупатель видит
+ *    одинаковыми (то же название, цена и сроки).
+ *    Например, DPD B2C и DPD CLASSIC оба приходят как
+ *    «Courier delivery» за одну цену. Из дублей оставляем
+ *    тариф с наименьшим service_code (dpd_b2c < dpd_classic),
+ *    чтобы выбор не зависел от порядка ответа Swotzy.
+ *
+ * 2. Гарантирует уникальность service_code.
+ *
+ * 3. Сортирует по цене, чтобы порядок был стабильным.
+ */
+function finalizeShopifyRates(rates = []) {
+  const byVisibleKey = new Map();
+
+  for (const rate of rates) {
+    const key = [
+      rate.service_name,
+      rate.total_price,
+      rate.currency,
+      rate.min_delivery_date || '',
+      rate.max_delivery_date || '',
+    ].join('|');
+
+    const existing = byVisibleKey.get(key);
+
+    if (
+      !existing ||
+      rate.service_code < existing.service_code
+    ) {
+      if (existing) {
+        console.log('Duplicate rate dropped:', existing.service_code);
+      }
+
+      byVisibleKey.set(key, rate);
+    } else {
+      console.log('Duplicate rate dropped:', rate.service_code);
+    }
+  }
+
+  const usedCodes = new Set();
+
+  return [...byVisibleKey.values()]
+    .sort(
+      (a, b) =>
+        Number(a.total_price) - Number(b.total_price) ||
+        a.service_code.localeCompare(b.service_code)
+    )
+    .map((rate) => {
+      let code = rate.service_code;
+      let suffix = 2;
+
+      while (usedCodes.has(code)) {
+        code = `${rate.service_code}_${suffix++}`;
+      }
+
+      usedCodes.add(code);
+
+      return code === rate.service_code
+        ? rate
+        : { ...rate, service_code: code };
+    });
 }
 
 /**
