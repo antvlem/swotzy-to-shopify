@@ -31,6 +31,28 @@ const DEFAULT_PACKAGE = {
   height: 10,
 };
 
+/*
+ * Таможенные данные для стран вне ЕС.
+ *
+ * Shopify CarrierService не передаёт код ТН ВЭД (HS)
+ * и страну происхождения, поэтому пока берём
+ * одно значение на все товары.
+ */
+const CUSTOMS_HS_CODE =
+  process.env.CUSTOMS_HS_CODE?.trim() ||
+  '8542319000';
+
+const CUSTOMS_COUNTRY_OF_ORIGIN =
+  process.env.CUSTOMS_COUNTRY_OF_ORIGIN?.trim() ||
+  'LV';
+
+/*
+ * Вес упаковки в граммах, прибавляется к весу товаров.
+ * По умолчанию 0 — считаем только товары.
+ */
+const PACKAGING_WEIGHT_GRAMS =
+  Number(process.env.PACKAGING_WEIGHT_GRAMS) || 0;
+
 /**
  * Проверка, что сервер работает.
  */
@@ -107,6 +129,12 @@ app.post('/shipping-rates', async (req, res) => {
      * Точная структура вложенных полей может потребовать
      * корректировки после следующего ответа Swotzy.
      */
+    const customsItems = isEuDestination(
+      shopifyRate.destination
+    )
+      ? null
+      : buildCustomsItems(shopifyRate.items);
+
     const swotzyPayload = {
       sender_address: mapAddress(
         shopifyRate.origin,
@@ -130,12 +158,19 @@ app.post('/shipping-rates', async (req, res) => {
             * Swotzy, судя по опубликованному примеру,
             * принимает вес в килограммах.
             */
-            weight: totalWeightGrams / 1000,
+            weight:
+              (totalWeightGrams +
+                PACKAGING_WEIGHT_GRAMS) /
+              1000,
 
             length: DEFAULT_PACKAGE.length,
             width: DEFAULT_PACKAGE.width,
             height: DEFAULT_PACKAGE.height,
           },
+
+          ...(customsItems?.length
+            ? { customs_items: customsItems }
+            : {}),
         },
       ],
     };
@@ -342,6 +377,46 @@ function calculateTotalWeight(items = []) {
 
     return total + grams * quantity;
   }, 0);
+}
+
+/**
+ * Проверяет, что доставка внутри ЕС
+ * и таможенные данные не нужны.
+ */
+function isEuDestination(destination = {}) {
+  const country = String(
+    destination.country ||
+      destination.country_code ||
+      ''
+  )
+    .trim()
+    .toUpperCase();
+
+  return EU_COUNTRY_CODES.has(country);
+}
+
+/**
+ * Формирует customs_items для Swotzy.
+ *
+ * value и weight указываются за одну единицу товара:
+ * value — в валюте запроса (Shopify передаёт центы),
+ * weight — в килограммах.
+ */
+function buildCustomsItems(items = []) {
+  return items
+    .filter(
+      (item) =>
+        item?.requires_shipping !== false &&
+        Number(item?.quantity) > 0
+    )
+    .map((item) => ({
+      title: item.name || item.sku || 'Goods',
+      quantity: Number(item.quantity),
+      value: (Number(item.price) || 0) / 100,
+      country_of_origin: CUSTOMS_COUNTRY_OF_ORIGIN,
+      weight: (Number(item.grams) || 0) / 1000,
+      hs_code: CUSTOMS_HS_CODE,
+    }));
 }
 
 /**
